@@ -1,16 +1,13 @@
 ; ============================================================================
 ; host_qwen4.asm - Qwen4-35B-A3B (qwen4exp) Host Orchestration:
 ;   - GGUF metadata & tensor setup (HC, PLE, split QKV/Gate, Beta/Alpha, MTP)
-;   - CPU 64-bit XOR N-gram hash + IQ4_NL 16-head gather from 11 GiB RAM shard
+;   - CPU 64-bit XOR N-gram hash + 16-head gather (Q8_0 or IQ4_NL) from the 11-21 GiB RAM shard
 ;   - 4-stream Hyper-Connection read/write graph emitters
 ;   - Layer-1 PLE / Engram GPU block emitter
 ; ============================================================================
 
 section .rodata
 align 16
-iq4nl_lut_f32:
-    dd -127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0
-    dd    1.0,   13.0,  25.0,  38.0,  53.0,  69.0,  89.0, 113.0
 q4_inv_hc:      dd 0.25
 q4_out_hc_norm: db 'output_hc_norm.weight',0
 q4_out_hc_down: db 'output_hc_down.weight',0
@@ -106,6 +103,7 @@ ple_nq_t:       resq 1
 ple_nc_t:       resq 1
 ple_conv_t:     resq 1
 ple_eos_id:     resq 1
+ple_dequant:    resq 1              ; active PLE row dequantizer (Q8_0 or IQ4_NL)
 ple_mult:       resq 3
 ple_offset:     resq 16
 ple_vocab:      resq 16
@@ -613,90 +611,11 @@ qwen4_clear_state:
     imul rdx,36
     jmp gpu_dma_copy
 
-; Convert IEEE-754 binary16 in EAX (low 16 bits) to binary32 in XMM0.
-; Pure scalar x86-64 (zero AVX/F16C dependency; Ring-0 bare-metal safe!).
-; Clobbers EAX, ECX, EDX.
-f16_to_f32_scalar:
-    mov ecx,eax
-    and ecx,0x8000
-    shl ecx,16                      ; sign bit in bit 31
-    mov edx,eax
-    shr edx,10
-    and edx,0x1f                    ; exp (5 bits)
-    and eax,0x03ff                  ; mant (10 bits)
-    test edx,edx
-    jz .sub_or_zero
-    cmp edx,31
-    je .inf_or_nan
-    add edx,112                     ; exp - 15 + 127
-    shl edx,23
-    shl eax,13
-    or eax,edx
-    or eax,ecx
-    movd xmm0,eax
-    ret
-.sub_or_zero:
-    test eax,eax
-    jnz .subnorm
-    movd xmm0,ecx
-    ret
-.subnorm:
-    ; Normalize subnormal: shift mant left until bit 10 is set
-    mov edx,113                     ; 127 - 14
-.sn_lp:
-    dec edx
-    shl eax,1
-    test eax,0x0400
-    jz .sn_lp
-    and eax,0x03ff
-    shl edx,23
-    shl eax,13
-    or eax,edx
-    or eax,ecx
-    movd xmm0,eax
-    ret
-.inf_or_nan:
-    shl eax,13
-    or eax,0x7f800000
-    or eax,ecx
-    movd xmm0,eax
-    ret
+; PLE row dequantizers (f16 converter, IQ4_NL and Q8_0 rows) live in
+; ple_dequant.inc - host unit tests build against that include alone.
+%include "ple_dequant.inc"
 
-; Dequantize one IQ4_NL row (128 elems = 4 blocks of 18 bytes) from RSI -> RDI (float[128]).
-; Preserves RBX, RBP, R12..R15.
-iq4nl_dequant_128:
-    push rbx
-    push r12
-    lea r12,[iq4nl_lut_f32]
-    mov ebx,4                       ; 4 blocks of 32 elems
-.blk:
-    movzx eax,word [rsi]            ; fp16 d
-    call f16_to_f32_scalar          ; xmm0 = d
-    add rsi,2
-    xor ecx,ecx                     ; j = 0..15
-.elem:
-    movzx eax,byte [rsi+rcx]
-    mov edx,eax
-    and eax,15
-    shr edx,4
-    movss xmm1,[r12+rax*4]
-    mulss xmm1,xmm0
-    movss [rdi+rcx*4],xmm1          ; out[j]
-    movss xmm2,[r12+rdx*4]
-    mulss xmm2,xmm0
-    movss [rdi+rcx*4+64],xmm2       ; out[j + 16]
-    inc ecx
-    cmp ecx,16
-    jb .elem
-    add rsi,16
-    add rdi,128                     ; 32 floats
-    dec ebx
-    jnz .blk
-    pop r12
-    pop rbx
-    ret
-
-; Compute PLE N-gram hashes & gather IQ4_NL rows for a batch of tokens.
+; Compute PLE N-gram hashes & gather rows (Q8_0 or IQ4_NL) for a batch of tokens.
 ; RSI = host u32 token_ids[], EDX = batch (1..CHUNK).
 ; Updates ple_prev[0..1] and burst-streams [batch, 2048] f32 to [s_ple_emb]!
 qwen4_ple_stage:
@@ -710,6 +629,15 @@ qwen4_ple_stage:
     push r15
     mov r12,rsi                     ; token_ids ptr
     mov r13d,edx                    ; batch
+    ; Pick the row dequantizer once per call: Q8_0 (type 8) or IQ4_NL (type 20).
+    cmp qword [ple_type],8
+    jne .pd_iq4nl
+    lea rax,[q8_0_dequant_128]
+    jmp .pd_ready
+.pd_iq4nl:
+    lea rax,[iq4nl_dequant_128]
+.pd_ready:
+    mov [ple_dequant],rax
     xor r14d,r14d                   ; i = 0..batch-1
     lea r15,[ple_host_buf]
 .tok:
@@ -765,13 +693,13 @@ qwen4_ple_stage:
     xor edx,edx
     div qword [ple_vocab+rbx*8]     ; rdx = mixed % vocab[h]
     add rdx,[ple_offset+rbx*8]      ; rdx = row_idx
-    imul rdx,[ple_row_bytes]        ; * 72 bytes
+    imul rdx,[ple_row_bytes]        ; row index * row_bytes (72 IQ4_NL / 136 Q8_0)
     mov rsi,[ple_table_base]
     add rsi,rdx
     mov rdi,r15
     push r8
     push r9
-    call iq4nl_dequant_128
+    call qword [ple_dequant]
     pop r9
     pop r8
     add r15,512                     ; 128 floats = 512 bytes

@@ -31,6 +31,7 @@ ple_file_end: resq 1
 ple_table_base: resq 1
 ple_table_rows: resq 1
 ple_row_bytes: resq 1
+ple_type: resq 1                  ; GGML dtype of the PLE table (8 = Q8_0, 20 = IQ4_NL)
 section .rodata
 meta_width: db 1,1,2,2,4,4,4,1,0,0,8,8,8
 align 4
@@ -288,7 +289,8 @@ gg_make_slice:
     mov rax,rcx
     ret
 ; Parse an in-memory PLE GGUF shard (RDI = base, RSI = byte_size).
-; Finds per_layer_token_embd.weight (IQ4_NL, type 20) and sets ple_table_base/rows/row_bytes.
+; Finds per_layer_token_embd.weight (Q8_0 type 8 or IQ4_NL type 20) and sets
+; ple_table_base/ple_table_rows/ple_row_bytes/ple_type.
 gg_parse_ple_mem:
     push rbx
     push r12
@@ -412,14 +414,23 @@ gg_parse_ple_mem:
     pop rcx
     pop rsi
     jne .ptnext
-    cmp ecx,20                      ; IQ4_NL
-    jne fail_gguf
-    ; row_bytes = (ne0 / 32) * 18
+    ; The PLE table is IQ4_NL (type 20, 18 B per 32 elements) or Q8_0 (type 8, 34 B).
+    cmp ecx,20
+    je .pt_iq4nl
+    cmp ecx,8
+    jne .ptnext
+    mov edi,34                      ; Q8_0: [f16 d][32 x i8]
+    jmp .pt_row
+.pt_iq4nl:
+    mov edi,18                      ; IQ4_NL: [f16 d][16 x 2 nibbles]
+.pt_row:
+    ; row_bytes = (ne0 / 32) * bytes_per_block
     shr rdx,5
-    imul rdx,18
+    imul rdx,rdi
     mov r8,r13
     mov r9,rax
     mov r10,rdx
+    mov [ple_type],rcx
     mov r11d,1
 .ptnext:
     dec r12

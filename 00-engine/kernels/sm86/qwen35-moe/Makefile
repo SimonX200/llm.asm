@@ -66,3 +66,14 @@ $(BUILD)/libpdl_test.so: tests/native_pdl_test.asm host_pdl.inc pdl_whitelist.in
 
 test-pdl: $(BUILD)/libpdl_test.so tests/test_pdl_bake.py
 	python3 -B tests/test_pdl_bake.py $(BUILD)/libpdl_test.so
+
+# Host unit tests for the PLE (n-gram) row dequantizers in ple_dequant.inc.
+# The real rows of a Qwen4-35B-A3B download are used when LLMASM_MODEL_DIR points at them.
+.PHONY: test-ple
+$(BUILD)/libple_test.so: tests/native_ple_test.asm ple_dequant.inc | $(BUILD)
+	nasm -Werror -f elf64 -I./ $< -o $(BUILD)/native_ple_test.o
+	ld -shared -Bsymbolic -z noexecstack -o $@ $(BUILD)/native_ple_test.o
+
+test-ple: $(BUILD)/libple_test.so tests/test_ple_dequant.py
+	python3 -B tests/test_ple_dequant.py $(BUILD)/libple_test.so
+
