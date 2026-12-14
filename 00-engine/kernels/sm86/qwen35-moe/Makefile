@@ -77,3 +77,13 @@ $(BUILD)/libple_test.so: tests/native_ple_test.asm ple_dequant.inc | $(BUILD)
 test-ple: $(BUILD)/libple_test.so tests/test_ple_dequant.py
 	python3 -B tests/test_ple_dequant.py $(BUILD)/libple_test.so
 
+# Host unit tests for the CPU expert kernel (moe_cpu.asm, AVX2 + F16C).
+# Not linked into build/qwen35 yet: the graph hookup (M5) brings it in.
+.PHONY: test-moe-cpu
+$(BUILD)/libmoe_cpu_test.so: moe_cpu.asm | $(BUILD)
+	nasm -Werror -f elf64 -I./ $< -o $(BUILD)/moe_cpu.o
+	ld -shared -Bsymbolic -z noexecstack -o $@ $(BUILD)/moe_cpu.o
+
+test-moe-cpu: $(BUILD)/libmoe_cpu_test.so tests/test_moe_cpu.py
+	python3 -B tests/test_moe_cpu.py $(BUILD)/libmoe_cpu_test.so
+
