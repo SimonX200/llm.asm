@@ -291,6 +291,20 @@ gg_make_slice:
 ; Parse an in-memory PLE GGUF shard (RDI = base, RSI = byte_size).
 ; Finds per_layer_token_embd.weight (Q8_0 type 8 or IQ4_NL type 20) and sets
 ; ple_table_base/ple_table_rows/ple_row_bytes/ple_type.
+; Unlike gg_open this runs on whatever file --ple-gguf names, so every read of a
+; length-prefixed field is bounded: without that a non-PLE GGUF (string arrays in the
+; metadata desynchronise the cursor) walked rsi out of the mapping and killed the
+; process with SIGSEGV instead of reporting the file as unusable. Only RDX is scratch
+; here, so the check uses nothing else.
+%macro PBOUND 0
+    mov rdx,[ple_file_end]
+    sub rdx,24                      ; headroom for the fixed-size reads behind the check
+    cmp rsi,rdx
+    ja fail_gguf
+    mov rdx,[ple_file_base]
+    cmp rsi,rdx
+    jb fail_gguf
+%endmacro
 gg_parse_ple_mem:
     push rbx
     push r12
@@ -321,17 +335,21 @@ gg_parse_ple_mem:
 .pmeta:
     test r14,r14
     jz .ptensors
+    PBOUND
     ; key string
     mov rbx,rsi
     lodsq
     add rsi,rax
+    PBOUND
     lodsd                           ; value type
     mov ecx,1
     cmp eax,9
     jne .pval
+    PBOUND
     lodsd
     mov rcx,[rsi]
     add rsi,8
+    PBOUND
 .pval:
     cmp eax,8
     je .pstr
@@ -346,16 +364,19 @@ gg_parse_ple_mem:
     call gg_equal
     pop rsi
     jne .pskip
+    PBOUND
     mov r15d,[rsi]
 .pskip:
     lea rdi,[meta_width]
     movzx eax,byte [rdi+rax]
     mul rcx
     add rsi,rax
+    PBOUND
     jmp .pnext
 .pstr:
     test rcx,rcx
     jz .pnext
+    PBOUND
     lodsq
     add rsi,rax
     dec rcx
@@ -371,9 +392,11 @@ gg_parse_ple_mem:
 .ptloop:
     test r12,r12
     jz .pdone
+    PBOUND
     mov rbx,rsi                     ; length-prefixed name
     lodsq
     add rsi,rax
+    PBOUND
     lodsd                           ; ndim
     mov ecx,eax
     push rbp
@@ -381,6 +404,7 @@ gg_parse_ple_mem:
     mov eax,1                       ; ne1
     xor edi,edi
 .pdim:
+    PBOUND
     mov rdx,[rsi]
     add rsi,8
     cmp edi,0
@@ -400,6 +424,7 @@ gg_parse_ple_mem:
     ; now rdx = ne0 (128), rax = ne1 (160003584)
     push rdx
     push rax
+    PBOUND
     lodsd                           ; type
     mov ecx,eax
     lodsq                           ; offset
@@ -433,6 +458,7 @@ gg_parse_ple_mem:
     mov [ple_type],rcx
     mov r11d,1
 .ptnext:
+    PBOUND
     dec r12
     jmp .ptloop
 .pdone:
