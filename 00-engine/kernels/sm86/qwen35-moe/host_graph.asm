@@ -127,6 +127,18 @@ state_ptrs: resq 64*2
 ssm_bytes: resq 1
 conv_bytes: resq 1
 kv_bytes: resq 1
+; expert placement plan (expert_place, --placement): per-layer bytes of ONE routed
+; expert and the residency map (expert_slot[layer*experts + expert] = VRAM slot, -1 = CPU)
+expert_bytes: resq 64
+expert_slot: resd 64*512
+plan_payload: resq 1
+plan_expert_bytes: resq 1
+plan_must_stay: resq 1
+plan_kv_bytes: resq 1
+plan_state_bytes: resq 1
+plan_free_bytes: resq 1
+plan_resident: resq 1
+plan_resident_bytes: resq 1
 temp: resq 1
 ; 20 activation buffers (CHUNK * MAX_WIDTH * 4 each)
 sx: resq 1
@@ -327,6 +339,14 @@ graph_init:
     RANGE hvalue,1,64
     RANGE rope_dim,2,256
     RANGE max_seq,1,65536
+    ; A VRAM-bounded run caps the context: the KV cache is the part that grows with it,
+    ; and 16384 tokens of it is what the expert-sharing budget on a 12 GiB card allows.
+    cmp qword [vram_mib],0
+    je .max_seq_ok
+    cmp qword [max_seq],16384
+    jbe .max_seq_ok
+    mov qword [max_seq],16384
+.max_seq_ok:
     test byte [dim],31
     jnz bad_shape
     test byte [rope_dim],1
@@ -896,6 +916,309 @@ graph_alloc:
     call clear_state
     ; Build the persistent graph for the initial context length.
     jmp build_decode_graph
+; ============================================================================
+; expert_place() - VRAM budget and routed-expert residency plan, host side only.
+; Runs after graph_init() when --placement is given, before any GPU call.
+;
+; Fill order (llm.asm-Tools/improvement-simonx200-expert-sharing-cpu-3080ti-10G/PLAN.md):
+;   1. everything that is not a routed expert (attention, hyper-connections, PLE
+;      heads, norms, embeddings, lm_head, shared expert, router) stays resident,
+;   2. the KV cache (kv_bytes twice per full-attention layer, width from kv_half)
+;      and the persistent DeltaNet state,
+;   3. activations + fixed pools as --overhead (M2.3 replaces that constant with
+;      the allocator's running total in host_device.asm::alloc_checked),
+;   4. what is left goes to whole routed experts, a uniform random subset per
+;      layer (LCG + multiply-shift), repeatable with --expert-seed.
+; An expert that is not chosen stays in the host mapping of the GGUF and is
+; computed on the CPU (moe_cpu.asm, M6). Never overshoots: each layer's room is
+; divided by that layer's own per-expert size.
+; ============================================================================
+section .rodata
+place_hdr:        db 'expert placement (--vram in MiB, sizes in MiB):',10,0
+place_budget:     db '  vram budget      : ',0
+place_payload:    db '  trunk payload    : ',0
+place_experts:    db '  routed experts   : ',0
+place_must:       db '  must stay in VRAM: ',0
+place_kv:         db '  kv cache         : ',0
+place_state:      db '  deltanet state   : ',0
+place_overhead:   db '  act+fixed pools  : ',0
+place_room:       db '  room for experts : ',0
+place_resident:   db '  resident experts : ',0
+place_of:         db ' of ',0
+place_cpu:        db '  cpu traffic/tok  : ',0
+place_kv_unit:    db '  kv/conv/ssm B    : ',0
+place_slash:      db ' / ',0
+place_too_small:  db '  NOT ENOUGH VRAM for the weights that must stay resident',10,0
+place_mib_nl:     db ' MiB',10,0
+place_nl:         db 10,0
+section .text
+; expert_row_bytes(rdi = tensor*) -> rax = bytes of ONE expert (row * n), 0 if rdi = 0
+expert_row_bytes:
+    xor eax,eax
+    test rdi,rdi
+    jz .erb_ret
+    mov rax,[rdi+tensor.row]
+    mov ecx,[rdi+tensor.n]
+    imul rax,rcx
+.erb_ret:
+    ret
+
+; place_mib(rdi = label, rsi = bytes) - print "label N MiB\n"
+place_mib:
+    sub rsp,16
+    mov [rsp],rsi
+    mov [rsp+8],rdi
+    call sys_write_str              ; label
+    mov rdi,[rsp]
+    shr rdi,20
+    call sys_print_u64              ; value in MiB
+    lea rdi,[place_mib_nl]
+    call sys_write_str              ; " MiB\n"
+    add rsp,16
+    ret
+
+expert_place:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    ; --- payload, and the routed-expert share of it ------------------------
+    xor r12,r12
+    lea r13,[tensor_index]
+    mov r14,[tensor_count]
+.payload:
+    add r12,[r13+tensor.bytes]
+    add r13,tensor_size
+    dec r14
+    jnz .payload
+    mov [plan_payload],r12
+    xor r13d,r13d                   ; layer
+    lea r14,[expert_bytes]
+    lea rbx,[layers]
+    xor r15,r15                     ; expert bytes over all layers
+.scan:
+    xor r10d,r10d
+    mov rdi,[rbx+EG]
+    test rdi,rdi
+    jz .scan_store                  ; dense layer: no routed experts
+    call expert_row_bytes
+    mov r10,rax
+    mov rdi,[rbx+EU]
+    call expert_row_bytes
+    test rax,rax
+    jz bad_shape
+    add r10,rax
+    mov rdi,[rbx+ED]
+    call expert_row_bytes
+    test rax,rax
+    jz bad_shape
+    add r10,rax
+    mov eax,[rdi+tensor.experts]
+    cmp rax,[experts]
+    jne bad_shape
+.scan_store:
+    mov [r14],r10
+    mov rax,[experts]
+    imul rax,r10                    ; this layer's routed-expert bytes
+    add r15,rax
+    add r14,8
+    add rbx,320
+    inc r13
+    mov rax,[nlayer]
+    movzx ecx,byte [mtp_ready]
+    add rax,rcx
+    cmp r13,rax
+    jb .scan
+    mov [plan_expert_bytes],r15
+    ; --- budget: everything but the experts, in fill order -----------------
+    mov r15,[vram_mib]
+    shl r15,20
+    mov rax,[plan_payload]
+    sub rax,[plan_expert_bytes]
+    mov [plan_must_stay],rax
+    sub r15,rax
+    mov rdx,[kv_bytes]
+    add rdx,rdx                     ; K and V
+    mov rcx,[nlayer]
+    sub rcx,[nlinear]               ; full-attention layers of the trunk
+    movzx eax,byte [mtp_ready]
+    add rcx,rax                     ; ... plus the MTP block when it runs
+    imul rdx,rcx
+    mov [plan_kv_bytes],rdx
+    sub r15,rdx
+    mov rdx,[conv_bytes]
+    add rdx,[ssm_bytes]
+    imul rdx,[nlinear]
+    mov [plan_state_bytes],rdx
+    sub r15,rdx
+    mov rdx,[overhead_mib]
+    shl rdx,20
+    sub r15,rdx
+    test r15,r15
+    jns .room_ok
+    lea rdi,[place_too_small]
+    call sys_write_str
+    xor r15d,r15d
+.room_ok:
+    mov [plan_free_bytes],r15
+    ; --- residency map: -1 = stays in RAM and runs on the CPU --------------
+    mov rax,[experts]
+    mov rcx,[nlayer]
+    movzx edx,byte [mtp_ready]
+    add rcx,rdx
+    imul rcx,rax
+    lea rdi,[expert_slot]
+    mov eax,-1
+    rep stosd
+    lea r14,[expert_bytes]
+    lea rbx,[expert_slot]
+    xor r12d,r12d                   ; resident experts, all layers
+    xor ebp,ebp                     ; layer
+    mov r13,[expert_seed]
+    test r13,r13
+    jnz .lcg_ready
+    mov r13,0x9e3779b97f4a7c15      ; default LCG state
+.lcg_ready:
+    test r15,r15
+    jle .pick_end                   ; nothing fits: every expert stays on the CPU
+    mov r10,[experts]
+    shl r10,2                       ; slot-array bytes per layer
+.pick_layer:
+    mov rdi,[r14]                   ; one expert of this layer, bytes
+    test rdi,rdi
+    jz .pick_next
+    mov rax,r15
+    xor edx,edx
+    div rdi
+    cmp rax,[experts]
+    cmova rax,[experts]
+    mov r11,rax                     ; how many still fit in this layer
+    test r11,r11
+    jz .pick_next
+    xor r9d,r9d                     ; expert index
+    xor r8d,r8d                     ; slots handed out in this layer
+.pick:
+    mov rax,r13
+    mov rcx,6364136223846793005
+    imul rax,rcx
+    mov rcx,1442695040888963407
+    add rax,rcx
+    mov r13,rax                     ; LCG step (PCG's constants, 64-bit)
+    mov rax,r13
+    mov rcx,[experts]
+    sub rcx,r9                      ; experts of this layer not looked at yet
+    mul rcx                         ; rdx = floor(rand * remaining / 2^64)
+    cmp rdx,r11
+    jae .pick_skip                  ; uniform subset: reject
+    mov [rbx+r9*4],r8d              ; this expert is resident in slot r8
+    inc r8
+    dec r11
+    inc r12
+    sub r15,rdi                     ; pay for it
+.pick_skip:
+    inc r9
+    test r11,r11
+    jz .pick_next
+    cmp r9,[experts]
+    jb .pick
+.pick_next:
+    add r14,8
+    add rbx,r10
+    inc rbp
+    mov rax,[nlayer]
+    movzx ecx,byte [mtp_ready]
+    add rax,rcx
+    cmp rbp,rax
+    jb .pick_layer
+.pick_end:
+    mov [plan_resident],r12
+    mov r12,[plan_free_bytes]
+    sub r12,r15                     ; bytes spent on resident experts
+    mov [plan_resident_bytes],r12
+    ; --- report ------------------------------------------------------------
+    lea rdi,[place_hdr]
+    call sys_write_str
+    lea rdi,[place_budget]
+    mov rsi,[vram_mib]
+    shl rsi,20
+    call place_mib
+    lea rdi,[place_payload]
+    mov rsi,[plan_payload]
+    call place_mib
+    lea rdi,[place_experts]
+    mov rsi,[plan_expert_bytes]
+    call place_mib
+    lea rdi,[place_must]
+    mov rsi,[plan_must_stay]
+    call place_mib
+    lea rdi,[place_kv]
+    mov rsi,[plan_kv_bytes]
+    call place_mib
+    lea rdi,[place_state]
+    mov rsi,[plan_state_bytes]
+    call place_mib
+    lea rdi,[place_overhead]
+    mov rsi,[overhead_mib]
+    shl rsi,20
+    call place_mib
+    lea rdi,[place_room]
+    mov rsi,[plan_free_bytes]
+    call place_mib
+    lea rdi,[place_resident]
+    call sys_write_str
+    mov rdi,[plan_resident]
+    call sys_print_u64
+    lea rdi,[place_of]
+    call sys_write_str
+    mov rax,[experts]
+    mov rcx,[nlayer]
+    movzx edx,byte [mtp_ready]
+    add rcx,rdx
+    imul rax,rcx
+    mov rdi,rax
+    call sys_print_u64
+    lea rdi,[place_nl]
+    call sys_write_str
+    ; the per-layer sizes graph_alloc() really reserves: kv / conv / ssm bytes / nlinear
+    lea rdi,[place_kv_unit]
+    call sys_write_str
+    mov rdi,[kv_bytes]
+    call sys_print_u64
+    lea rdi,[place_slash]
+    call sys_write_str
+    mov rdi,[conv_bytes]
+    call sys_print_u64
+    lea rdi,[place_slash]
+    call sys_write_str
+    mov rdi,[ssm_bytes]
+    call sys_print_u64
+    lea rdi,[place_slash]
+    call sys_write_str
+    mov rdi,[nlinear]
+    call sys_print_u64
+    lea rdi,[place_nl]
+    call sys_write_str
+    ; expected traffic on the CPU: the non-resident expert bytes, topk of `experts`
+    mov rsi,[plan_expert_bytes]
+    sub rsi,[plan_resident_bytes]
+    imul rsi,[topk]
+    mov rax,rsi
+    xor edx,edx
+    div qword [experts]
+    mov rsi,rax
+    lea rdi,[place_cpu]
+    call place_mib
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+
+
 
 clear_state:
     mov qword [position],0

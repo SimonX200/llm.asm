@@ -143,6 +143,7 @@ section .rodata
 usage: db 'qwen35 -m MODEL --gpu N [-p TEXT | --chat | --token ID | --input-ids FILE] [-n COUNT]',10
     db '  [--raw] [--no-think] [--tokens] [--max-seq N] [--kv-fp16 | --kv-fp32]',10
     db '  [--prefill-chunk N] [--prefill-imma | --prefill-hmma]',10
+    db '  [--vram MIB --placement [--kv-int8] [--expert-seed N] [--overhead MIB]]',10
     db '  [--temp T] [--top-k K] [--top-p P] [--seed N] [--repeat-penalty R]',10
     db '  [--inspect | --upload | --tokenize | --detokenize | --dump-logits | --bench]',10,0
 hmma_opt: db '--prefill-hmma',0
@@ -167,6 +168,12 @@ tensor_msg: db 'tensor count = ',0
 token_opt: db '--token',0
 chunk_opt: db '--prefill-chunk',0
 max_opt: db '--max-seq',0
+vram_opt: db '--vram',0
+overhead_opt: db '--overhead',0
+expert_seed_opt: db '--expert-seed',0
+placement_opt: db '--placement',0
+kvint8_opt: db '--kv-int8',0
+vram_needs_placement: db '--vram / --kv-int8 are budget-only until the placement is applied at allocation time (PLAN.md M3): use --placement',10,0
 count_opt: db '-n',0
 chat_opt: db '--chat',0
 raw_opt: db '--raw',0
@@ -190,6 +197,11 @@ first_id: resd 1
 token_mode: resb 1
 serve_abi_mode: resb 1
 gen_count: resq 1
+; VRAM budget and expert placement (--vram / --placement, see PLAN.md)
+vram_mib: resq 1
+overhead_mib: resq 1
+expert_seed: resq 1
+placement_mode: resb 1
 section .text
 global _start
 _start:
@@ -198,6 +210,7 @@ _start:
     mov dword [device],-1
     mov qword [max_seq],4096
     mov qword [gen_count],32
+    mov qword [overhead_mib],192    ; activations + fixed pools (measured, Qwen4-35B)
     mov qword [prompt_text],prompt_default
     pop r15
     dec r15
@@ -234,6 +247,11 @@ _start:
     OPTION upload_opt,.upload
     OPTION token_opt,.token
     OPTION max_opt,.max
+    OPTION vram_opt,.vram
+    OPTION overhead_opt,.overhead
+    OPTION expert_seed_opt,.expert_seed
+    OPTION placement_opt,.placement
+    OPTION kvint8_opt,.kvint8
     OPTION chunk_opt,.chunk
     OPTION count_opt,.count
     OPTION prompt_opt,.prompt
@@ -340,6 +358,30 @@ _start:
     call number
     mov [max_seq],rax
     jmp .options
+.vram:
+    call next_option
+    call number
+    test rax,rax
+    jz usage_error
+    mov [vram_mib],rax
+    jmp .options
+.overhead:
+    call next_option
+    call number
+    mov [overhead_mib],rax
+    jmp .options
+.expert_seed:
+    call next_option
+    mov r8d,0xffffffff
+    call number_limited
+    mov [expert_seed],rax
+    jmp .options
+.placement:
+    mov byte [placement_mode],1
+    jmp .options
+.kvint8:
+    mov byte [kv_half],2
+    jmp .options
 .count:
     call next_option
     call number
@@ -380,6 +422,12 @@ _start:
     jz .no_ple
     call gg_open_ple
 .no_ple:
+    cmp byte [placement_mode],0
+    je .inspect_gate
+    call graph_init
+    call expert_place
+    jmp success
+.inspect_gate:
     cmp byte [inspect],1
     jne .configure
     call graph_init
@@ -398,6 +446,12 @@ _start:
     je detokenize_only
     jmp tokenize_only
 .inference:
+    ; The budget is not applied to the allocations yet (PLAN.md M3): refuse quietly
+    ; rather than upload the whole trunk and overrun the card.
+    cmp qword [vram_mib],0
+    jne vram_budget_only
+    cmp byte [kv_half],2
+    je vram_budget_only
     call graph_init
     call tokenizer_init
     mov edi,[device]
@@ -479,6 +533,9 @@ number_limited:
     jmp .digit
 .done:
     ret
+vram_budget_only:
+    lea rdi,[vram_needs_placement]
+    jmp fatal
 usage_error:
     lea rdi,[usage]
 fatal:
